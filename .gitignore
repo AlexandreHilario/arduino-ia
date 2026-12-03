@@ -3,3 +3,4 @@ __pycache__/
 dados/
 modelo.joblib
 modelo_do_zero/
+/yolov8n.pt

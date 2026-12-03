@@ -47,6 +47,132 @@ py -3.11 -m venv .venv
 No Linux, crie o ambiente com `python3 -m venv .venv` e use
 `.venv/bin/python` nos comandos abaixo no lugar de `.\.venv\Scripts\python.exe`.
 
+## Várias caixas na webcam com YOLO
+
+O comando `detectar` abre a webcam em tela cheia e desenha uma caixa com
+**Homem** ou **Zumbi** e a confiança para cada detecção. A IA processa um quadro
+por vez em segundo plano, enquanto a imagem da câmera continua sendo exibida.
+O modo da maquete e o teste do Teachable Machine continuam no comando `executar`.
+
+### Usar o classificador YOLO `best.pt` na raiz
+
+Com o `best.pt` treinado em classificação, o YOLOv8n localiza pessoas.
+Com uma única caixa, o `best.pt` recebe o quadro inteiro para manter o contexto
+usado no treino. Com várias caixas, o programa completa cada recorte com
+bordas neutras para o classificador receber o objeto inteiro.
+A caixa mostra **Homem** ou **Zumbi** e
+a confiança do classificador. Bonecos ou fantasias que o YOLOv8n não localizar
+como pessoa ficam sem caixa. Para ensinar o modelo a localizar esses alvos,
+siga o treino de detecção abaixo. [Classes do YOLO pré-treinado](https://docs.ultralytics.com/datasets/detect/coco/)
+
+```bash
+.venv/bin/python -m pip install "ultralytics>=8.4.226,<9"
+.venv/bin/python projeto.py detectar --camera 0
+```
+
+O comando procura `best.pt` na raiz do projeto por padrão. Para escolher
+outro peso, passe `--modelo caminho/best.pt`.
+Na primeira execução com o classificador, o Ultralytics baixa `yolov8n.pt`
+se precisar. Para rodar offline, coloque o peso oficial na raiz do projeto.
+[Download do YOLOv8n](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt)
+
+### Preparar as imagens
+
+1. Escolha imagens variadas de `dados/normal` e `dados/zumbi`. Acrescente
+   capturas da webcam com dois objetos da mesma classe, as duas classes juntas,
+   objetos parcialmente sobrepostos e cenas vazias. Varie o fundo, a iluminação
+   e a distância. Use sessões novas de captura para validação e teste quando
+   a origem das fotos antigas for desconhecida.
+2. Separe as imagens em treino, validação e teste antes de anotar. Mantenha
+   todos os quadros da mesma gravação ou sessão no mesmo conjunto. Inclua
+   as duas classes nos três conjuntos.
+3. No [Label Studio local](https://labelstud.io/guide/install), crie um projeto
+   de detecção por conjunto usando esta configuração de rotulagem.
+
+   ```xml
+   <View>
+     <Image name="imagem" value="$image"/>
+     <RectangleLabels name="caixa" toName="imagem">
+       <Label value="normal"/>
+       <Label value="zumbi"/>
+     </RectangleLabels>
+   </View>
+   ```
+
+4. Marque um retângulo justo por objeto visível e exporte cada projeto como
+   **YOLO**. Confira a ordem em `classes.txt`, com `normal` na primeira linha
+   e `zumbi` na segunda. Organize as imagens e os arquivos de rótulo com o
+   mesmo nome aplicando a estrutura abaixo. Inclua as imagens de fundo
+   mesmo quando a exportação não gerar um rótulo para elas.
+   [Exportação do Label Studio](https://labelstud.io/guide/export.html)
+   · [Formato de dados da Ultralytics](https://docs.ultralytics.com/datasets/detect/)
+
+```text
+dataset_yolo/
+├── data.yaml
+├── images/
+│   ├── train/
+│   ├── val/
+│   └── test/
+└── labels/
+    ├── train/
+    ├── val/
+    └── test/
+```
+
+Salve este conteúdo em `dataset_yolo/data.yaml` e compacte a pasta inteira
+como `dataset_yolo.zip`.
+
+```yaml
+path: /content/dataset_yolo
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: normal
+  1: zumbi
+```
+
+### Treinar no Colab
+
+Selecione um ambiente com GPU e envie `dataset_yolo.zip` para `/content`
+pelo painel de arquivos. Execute as células abaixo.
+
+```python
+%pip install "ultralytics>=8.4,<9"
+!unzip -oq /content/dataset_yolo.zip -d /content
+```
+
+```python
+from pathlib import Path
+from ultralytics import YOLO
+from google.colab import files
+
+dados = "/content/dataset_yolo/data.yaml"
+modelo = YOLO("yolov8n.pt")
+modelo.train(data=dados, epochs=60, imgsz=640, device=0, project="/content/treinos", name="zumbis")
+
+peso = Path(modelo.trainer.save_dir) / "weights" / "best.pt"
+metricas = YOLO(str(peso)).val(data=dados, split="test", imgsz=416, device=0)
+print(f"mAP50: {metricas.box.map50:.3f} | mAP50-95: {metricas.box.map:.3f}")
+files.download(str(peso))
+```
+
+### Rodar na webcam sem Arduino
+
+Salve o arquivo baixado como `modelo_yolo/best.pt`. Na raiz do projeto, rode
+os comandos abaixo. No Windows, use `.\.venv\Scripts\python.exe` no lugar
+de `.venv/bin/python`.
+
+```bash
+.venv/bin/python -m pip install "ultralytics>=8.4,<9"
+.venv/bin/python projeto.py detectar --camera 0 --modelo modelo_yolo/best.pt
+```
+
+Se precisar, ajuste `--confianca` (padrão `0.35`) ou `--imgsz`
+(padrão `416`). Teste com dois zumbis, duas pessoas, um de cada classe e uma
+cena vazia. Pressione **Esc** ou **Q** para fechar.
+
 ## Treinamento do modelo do zero — explicação para apresentação
 
 ### Objetivo e significado de “do zero”
@@ -456,6 +582,17 @@ treinado do zero, execute:
 ```
 
 Use o caminho `/dev/video10` explicitamente para selecionar o celular.
+Para usar o `best.pt` com as caixas e também responder ao Arduino, deixe o
+scrcpy aberto, feche o Monitor Serial da Arduino IDE e rode:
+
+```bash
+.venv/bin/python projeto.py detectar --camera /dev/video10 --porta /dev/ttyUSB0
+```
+
+Após receber `ANALISAR`, o programa usa um quadro novo e responde `Z` se
+houver uma caixa Zumbi com pelo menos 80% de confiança. Nos outros casos,
+responde `N`. Ajuste `--porta` se a placa estiver em outro dispositivo.
+
 Se nao abrir, confira `ls -l /dev/video10`, as permissoes e a saida do scrcpy.
 Q encerra o projeto; Ctrl+C no primeiro terminal encerra a transmissao do celular.
 

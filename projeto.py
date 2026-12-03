@@ -23,6 +23,16 @@ def camera(indice):
     return cap
 
 
+def configurar_preview(cap, janela):
+    import cv2
+
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cv2.namedWindow(janela, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    cv2.setWindowProperty(janela, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+
 def capturar(args):
     import cv2
     pasta = BASE / "dados" / args.classe
@@ -136,7 +146,38 @@ def avaliar(args):
     print(json.dumps(resultado, indent=2))
 
 
+def localizar(imagem, modelo, limiar):
+    """Procura a classe em recortes sobrepostos de diferentes tamanhos."""
+    largura, altura = imagem.size
+    melhor = None
+    for escala in (.40, .65, .90):
+        lado = max(1, round(min(largura, altura) * escala))
+        passo = max(1, lado // 2)
+        colunas = (largura - lado + passo - 1) // passo
+        linhas = (altura - lado + passo - 1) // passo
+        for linha in range(linhas + 1):
+            y = round(linha * (altura - lado) / max(1, linhas))
+            for coluna in range(colunas + 1):
+                x = round(coluna * (largura - lado) / max(1, colunas))
+                caixa = (x, y, x + lado, y + lado)
+                classe, confianca = modelo.prever(imagem.crop(caixa))
+                if classe in ("normal", "zumbi") and confianca >= limiar:
+                    if melhor is None or confianca > melhor[1]:
+                        melhor = classe, confianca, caixa
+    return melhor
+
+
+def localizar_frame(frame, modelo, limiar):
+    import cv2
+    from PIL import Image
+
+    imagem = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    return localizar(imagem, modelo, limiar)
+
+
 def executar(args):
+    from concurrent.futures import ThreadPoolExecutor
+
     import cv2
     import serial
     from PIL import Image
@@ -144,8 +185,15 @@ def executar(args):
     cap = camera(args.camera)
     conexao = None
     buffer = b""
-    texto = "Aguardando ANALISAR do Arduino..."
+    texto = "Analisando camera..." if args.sem_arduino else "Aguardando ANALISAR do Arduino..."
+    janela = "Torre anti-zumbi"
+    rotulos_preview = {"normal": ("Homem", (80, 220, 80)), "zumbi": ("Zumbi", (60, 80, 255))}
+    destaque = None
+    tamanho_destaque = None
+    inferencia = None
+    executor = ThreadPoolExecutor(max_workers=1) if args.sem_arduino else None
     try:
+        configurar_preview(cap, janela)
         if not args.sem_arduino:
             conexao = serial.Serial(args.porta, 9600, timeout=0, write_timeout=1)
             time.sleep(2)
@@ -160,30 +208,124 @@ def executar(args):
                         analisar = True
                     elif linha.strip() == b"LONGE":
                         analisar = False
+                        destaque = None
                         texto = "Aguardando aproximacao (< 200 cm)..."
                 buffer = buffer[-128:]
             ok, frame = cap.read()
             if not ok:
                 raise RuntimeError("Falha ao ler a camera.")
-            if analisar:
+            if executor is not None:
+                if inferencia is not None and inferencia.done():
+                    destaque = inferencia.result()
+                    tamanho_destaque = tamanho_inferencia
+                    texto = "" if destaque else "Nenhuma regiao acima do limiar de confianca"
+                    inferencia = None
+                if inferencia is None:
+                    tamanho_inferencia = frame.shape[:2]
+                    inferencia = executor.submit(localizar_frame, frame, modelo, args.confianca)
+            elif analisar:
                 imagem = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 classe, confianca = modelo.prever(imagem)
                 resposta = decisao(classe, confianca, args.confianca)
-                if conexao:
-                    conexao.write((resposta + "\n").encode("ascii"))
+                conexao.write((resposta + "\n").encode("ascii"))
                 texto = f"{classe}: {confianca:.0%} | resposta: {resposta}"
-            cv2.putText(frame, texto, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 255, 0), 2)
-            cv2.imshow("Torre anti-zumbi - Q para sair", frame)
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+                destaque = localizar(imagem, modelo, args.confianca)
+                tamanho_destaque = frame.shape[:2]
+            preview = cv2.flip(frame, 1)
+            if destaque and tamanho_destaque == preview.shape[:2]:
+                classe, confianca, (x1, y1, x2, y2) = destaque
+                rotulo, cor = rotulos_preview[classe]
+                largura = preview.shape[1]
+                esquerda, direita = largura - x2, largura - x1 - 1
+                cv2.rectangle(preview, (esquerda, y1), (direita, y2 - 1), cor, 3)
+                cv2.putText(preview, f"{rotulo} {confianca:.0%}", (esquerda, max(24, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, .85, cor, 2)
+            if texto:
+                cv2.putText(preview, texto, (10, preview.shape[0] - 12),
+                            cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 2)
+            cv2.imshow(janela, preview)
+            if cv2.waitKey(1) & 0xFF in (27, ord("q"), ord("Q")):
                 break
     finally:
         cap.release()
         cv2.destroyAllWindows()
+        if executor is not None:
+            executor.shutdown(cancel_futures=True)
         if conexao:
             try:
                 conexao.write(b"N\n")
             finally:
                 conexao.close()
+
+
+def detectar(args):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+
+    from detector_yolo import DetectorYOLO, desenhar_deteccoes
+
+    detector = DetectorYOLO(args.modelo, args.confianca, args.imgsz)
+    cap = camera(args.camera)
+    janela = "Detector de zumbis e pessoas"
+    inferencia = None
+    resultado = None
+    tamanho_resultado = None
+    conexao = None
+    buffer = b""
+    pedido = None
+    pedido_inferencia = None
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            configurar_preview(cap, janela)
+            if args.porta:
+                import serial
+
+                conexao = serial.Serial(args.porta, 9600, timeout=0, write_timeout=1)
+            while True:
+                if conexao is not None:
+                    buffer += conexao.read(conexao.in_waiting)
+                    while b"\n" in buffer:
+                        linha, buffer = buffer.split(b"\n", 1)
+                        if linha.strip() == b"ANALISAR":
+                            pedido = time.monotonic()
+                        elif linha.strip() == b"LONGE":
+                            pedido = None
+                    buffer = buffer[-128:]
+                    if pedido is not None and time.monotonic() - pedido >= 1.25:
+                        conexao.write(b"N\n")
+                        pedido = None
+
+                ok, frame = cap.read()
+                if not ok:
+                    raise RuntimeError("Falha ao ler a camera.")
+
+                if inferencia is not None and inferencia.done():
+                    resultado = inferencia.result()
+                    tamanho_resultado = tamanho_inferencia
+                    if pedido is not None and pedido == pedido_inferencia:
+                        zumbi = any(decisao(d.classe, d.confianca, .80) == "Z" for d in resultado)
+                        resposta = b"Z\n" if zumbi and time.monotonic() - pedido < 1.25 else b"N\n"
+                        conexao.write(resposta)
+                        pedido = None
+                    inferencia = None
+                # Enquanto a IA estiver ocupada, os quadros seguintes servem só para exibição.
+                if inferencia is None:
+                    tamanho_inferencia = frame.shape[:2]
+                    pedido_inferencia = pedido
+                    inferencia = executor.submit(detector.detectar, frame.copy())
+
+                preview = cv2.flip(frame, 1)
+                if tamanho_resultado == preview.shape[:2]:
+                    desenhar_deteccoes(preview, resultado)
+                cv2.imshow(janela, preview)
+                if cv2.waitKey(1) & 0xFF in (27, ord("q"), ord("Q")):
+                    break
+        finally:
+            if conexao is not None:
+                conexao.close()
+            cap.release()
+            cv2.destroyAllWindows()
 
 
 def main():
@@ -198,6 +340,13 @@ def main():
     executar_parser.add_argument("--camera", default="0", help="Indice ou caminho, como /dev/video10")
     executar_parser.add_argument("--sem-arduino", action="store_true")
     executar_parser.set_defaults(func=executar)
+    detectar_parser = comandos.add_parser("detectar", help="Usar um modelo YOLO na webcam")
+    detectar_parser.add_argument("--camera", default="0", help="Indice ou caminho, como /dev/video10")
+    detectar_parser.add_argument("--porta", help="Porta serial do Arduino, como /dev/ttyUSB0")
+    detectar_parser.add_argument("--modelo", type=Path, default=BASE / "best.pt", help="Pesos YOLO (padrão: best.pt na raiz)")
+    detectar_parser.add_argument("--confianca", type=float, default=.35, help="Limiar de confiança (padrão: 0.35)")
+    detectar_parser.add_argument("--imgsz", type=int, help="Tamanho usado na inferência (detecção: 416, classificação: 224)")
+    detectar_parser.set_defaults(func=detectar)
     avaliacao = comandos.add_parser("avaliar", help="Avaliar imagens novas, separadas do treino")
     avaliacao.add_argument("--dados", type=Path, default=BASE / "testes")
     avaliacao.add_argument("--relatorio", type=Path, default=BASE / "avaliacao.json")
@@ -207,9 +356,11 @@ def main():
         comando.add_argument("--rotulos", type=Path, default=PASTA_MODELO / "labels.txt")
         comando.add_argument("--confianca", type=float, default=.80)
     args = parser.parse_args()
-    if args.comando in ("executar", "avaliar"):
+    if hasattr(args, "confianca"):
         if not 0 < args.confianca <= 1:
             parser.error("Use confianca maior que 0 e ate 1.")
+    if args.comando == "detectar" and args.imgsz is not None and args.imgsz <= 0:
+        detectar_parser.error("Use imgsz maior que zero.")
     try:
         args.func(args)
     except (RuntimeError, ValueError, OSError, ImportError) as erro:
